@@ -119,12 +119,18 @@ def _pool_backbone(enc, token_ids, padding_mask):
     return jnp.sum(hidden * mask, axis=1) / jnp.maximum(jnp.sum(mask, axis=1), 1e-6)
 
 
+def _to_device(arr: np.ndarray, data_sharding=None) -> jax.Array:
+    x = jnp.asarray(arr, dtype=jnp.int32)
+    return jax.device_put(x, data_sharding) if data_sharding is not None else x
+
+
 def evaluate_jepa(
     encoder,
     predictor,
     dataset: TokenizedPairDataset,
     batch_size: int,
     seed: int = 0,
+    data_sharding=None,
 ) -> dict[str, float]:
     """Evaluate JEPA encoder + predictor on a full dataset without JIT recompiles."""
     n = len(dataset)
@@ -135,16 +141,16 @@ def evaluate_jepa(
         end = min(start + batch_size, n)
         valid = end - start
 
-        x_ids = jnp.asarray(_pad_to_batch_size(dataset.x_ids[start:end], batch_size), dtype=jnp.int32)
-        x_mask = jnp.asarray(_pad_to_batch_size(dataset.x_mask[start:end], batch_size), dtype=jnp.int32)
-        y_ids = jnp.asarray(_pad_to_batch_size(dataset.y_ids[start:end], batch_size), dtype=jnp.int32)
-        y_mask = jnp.asarray(_pad_to_batch_size(dataset.y_mask[start:end], batch_size), dtype=jnp.int32)
+        x_ids = _to_device(_pad_to_batch_size(dataset.x_ids[start:end], batch_size), data_sharding)
+        x_mask = _to_device(_pad_to_batch_size(dataset.x_mask[start:end], batch_size), data_sharding)
+        y_ids = _to_device(_pad_to_batch_size(dataset.y_ids[start:end], batch_size), data_sharding)
+        y_mask = _to_device(_pad_to_batch_size(dataset.y_mask[start:end], batch_size), data_sharding)
 
         batch_key = jax.random.fold_in(base_key, batch_idx)
         if dataset.has_cond:
             assert dataset.c_ids is not None and dataset.c_mask is not None
-            c_ids = jnp.asarray(_pad_to_batch_size(dataset.c_ids[start:end], batch_size), dtype=jnp.int32)
-            c_mask = jnp.asarray(_pad_to_batch_size(dataset.c_mask[start:end], batch_size), dtype=jnp.int32)
+            c_ids = _to_device(_pad_to_batch_size(dataset.c_ids[start:end], batch_size), data_sharding)
+            c_mask = _to_device(_pad_to_batch_size(dataset.c_mask[start:end], batch_size), data_sharding)
             z_x, z_y, z_y_hat = _encode_and_predict_cond(
                 encoder, predictor, batch_key, x_ids, x_mask, y_ids, y_mask, c_ids, c_mask
             )
@@ -187,6 +193,7 @@ def evaluate_frozen_baseline(
     encoder,
     dataset: TokenizedPairDataset,
     batch_size: int,
+    data_sharding=None,
 ) -> dict[str, float]:
     """Evaluate raw frozen ModernBERT pooled hidden states (h_x -> h_y) via cosine retrieval."""
     n = len(dataset)
@@ -196,10 +203,10 @@ def evaluate_frozen_baseline(
         end = min(start + batch_size, n)
         valid = end - start
 
-        x_ids = jnp.asarray(_pad_to_batch_size(dataset.x_ids[start:end], batch_size), dtype=jnp.int32)
-        x_mask = jnp.asarray(_pad_to_batch_size(dataset.x_mask[start:end], batch_size), dtype=jnp.int32)
-        y_ids = jnp.asarray(_pad_to_batch_size(dataset.y_ids[start:end], batch_size), dtype=jnp.int32)
-        y_mask = jnp.asarray(_pad_to_batch_size(dataset.y_mask[start:end], batch_size), dtype=jnp.int32)
+        x_ids = _to_device(_pad_to_batch_size(dataset.x_ids[start:end], batch_size), data_sharding)
+        x_mask = _to_device(_pad_to_batch_size(dataset.x_mask[start:end], batch_size), data_sharding)
+        y_ids = _to_device(_pad_to_batch_size(dataset.y_ids[start:end], batch_size), data_sharding)
+        y_mask = _to_device(_pad_to_batch_size(dataset.y_mask[start:end], batch_size), data_sharding)
 
         hx = _pool_backbone(encoder, x_ids, x_mask)
         hy = _pool_backbone(encoder, y_ids, y_mask)

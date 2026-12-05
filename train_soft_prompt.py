@@ -200,6 +200,64 @@ def tokenize_lm_pairs(
     return token_ids, padding_mask, loss_mask
 
 
+DOMAIN_ACTION_PREFIX: dict[str, str] = {
+    "nl2bash": "BASH: ",
+    "spider": "SQL: ",
+    "codesearchnet": "PYTHON: ",
+}
+
+
+def load_multi_domain_latents(
+    jepa_ckpt: Path,
+    dataset_names: list[str],
+    max_per_domain: int = 10000,
+) -> tuple[dict, dict[str, dict]]:
+    """Load/precompute latent bundles for 1+ domains, balancing train sets when combined."""
+    per_domain: dict[str, dict] = {}
+    multi = len(dataset_names) > 1
+
+    for ds_name in dataset_names:
+        cache_path = Path(".cache/soft_prompt") / f"{jepa_ckpt.stem}_{ds_name}_v2.pkl"
+        b = precompute_jepa_latents(jepa_ckpt, ds_name, cache_path)
+        prefix = DOMAIN_ACTION_PREFIX.get(ds_name, "") if multi else ""
+        if prefix:
+            b = dict(b)
+            b["train_y"] = [f"{prefix}{y.strip()}" for y in b["train_y"]]
+            b["val_y"] = [f"{prefix}{y.strip()}" for y in b["val_y"]]
+        per_domain[ds_name] = b
+
+    if not multi:
+        only = per_domain[dataset_names[0]]
+        return only, per_domain
+
+    # Balance training splits across domains (cap large, wrap smaller deterministically)
+    target_n = min(max_per_domain, max(len(b["train_x"]) for b in per_domain.values()))
+    tr_x, tr_y, tr_zt, tr_zy, tr_zpred = [], [], [], [], []
+    for ds_name in dataset_names:
+        b = per_domain[ds_name]
+        n_avail = len(b["train_x"])
+        idx = np.arange(target_n) % n_avail
+        tr_x.extend([b["train_x"][i] for i in idx])
+        tr_y.extend([b["train_y"][i] for i in idx])
+        tr_zt.append(b["train_zt"][idx])
+        tr_zy.append(b["train_zy"][idx])
+        tr_zpred.append(b["train_zpred"][idx])
+
+    merged_train = {
+        "train_x": tr_x,
+        "train_y": tr_y,
+        "train_zt": np.concatenate(tr_zt, axis=0),
+        "train_zy": np.concatenate(tr_zy, axis=0),
+        "train_zpred": np.concatenate(tr_zpred, axis=0),
+    }
+    print(
+        f"Combined soft-prompt train set: {dataset_names} "
+        f"({target_n} per domain = {len(tr_x)} total, action-prefixed)",
+        flush=True,
+    )
+    return merged_train, per_domain
+
+
 def train_soft_prompt(
     cfg: JEPAConfig,
     jepa_ckpt: Path,
@@ -209,28 +267,38 @@ def train_soft_prompt(
     max_steps_per_epoch: int | None = None,
     save_best: bool = True,
 ) -> None:
-    cache_path = Path(".cache/soft_prompt") / f"{jepa_ckpt.stem}_{dataset_name}_v2.pkl"
-    bundle = precompute_jepa_latents(jepa_ckpt, dataset_name, cache_path)
+    dataset_names = [s.strip() for s in dataset_name.split(",") if s.strip()]
+    tag = "_".join(dataset_names)
+    train_bundle, val_bundles = load_multi_domain_latents(jepa_ckpt, dataset_names)
 
     llm_tok = AutoTokenizer.from_pretrained(cfg.soft_prompt.llm_tokenizer_name)
     max_len = cfg.soft_prompt.max_seq_length
 
     tr_ids, tr_pmask, tr_lmask = tokenize_lm_pairs(
-        llm_tok, bundle["train_x"], bundle["train_y"], max_len
+        llm_tok, train_bundle["train_x"], train_bundle["train_y"], max_len
     )
-    va_ids, va_pmask, va_lmask = tokenize_lm_pairs(
-        llm_tok, bundle["val_x"], bundle["val_y"], max_len
-    )
+    tr_zt, tr_zpred = train_bundle["train_zt"], train_bundle["train_zpred"]
 
-    tr_zt, tr_zpred = bundle["train_zt"], bundle["train_zpred"]
-    va_zt, va_zpred = bundle["val_zt"], bundle["val_zpred"]
+    val_tokenized: dict[str, dict] = {}
+    for ds_name, b in val_bundles.items():
+        v_ids, v_pmask, v_lmask = tokenize_lm_pairs(llm_tok, b["val_x"], b["val_y"], max_len)
+        val_tokenized[ds_name] = {
+            "ids": v_ids,
+            "pmask": v_pmask,
+            "lmask": v_lmask,
+            "zt": b["val_zt"],
+            "zpred": b["val_zpred"],
+            "x": b["val_x"],
+            "y": b["val_y"],
+        }
 
     # Load frozen Qwen2 causal LM + trainable JEPASoftPromptAdapter
     bridge = FrozenCausalLMBridge.from_preset(cfg, rngs=nnx.Rngs(cfg.seed))
     n_adapter = sum(x.size for x in jax.tree.leaves(nnx.state(bridge.adapter, nnx.Param)))
     print(
         f"Loaded {cfg.soft_prompt.llm_preset} (embed_rms={bridge.embed_rms:.5f}) | "
-        f"Trainable adapter params: {n_adapter:,}"
+        f"Trainable adapter params: {n_adapter:,}",
+        flush=True,
     )
 
     steps_per_epoch = len(tr_ids) // batch_size
@@ -265,41 +333,42 @@ def train_soft_prompt(
     def eval_step(m, zt, zy, ids, pmask, lmask):
         return m.loss(zt, zy, ids, pmask, lmask)
 
-    def evaluate_val(use_predicted: bool = True) -> float:
-        target_z = va_zpred if use_predicted else bundle["val_zy"]
+    def evaluate_split(v: dict, *, zero_latents: bool = False) -> float:
         losses = []
-        n = len(va_ids)
+        n = len(v["ids"])
+        zeros = jnp.zeros((batch_size, cfg.latent_dim), jnp.float32) if zero_latents else None
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
             if end - start < batch_size:
                 break
+            zt_b = zeros if zero_latents else jnp.asarray(v["zt"][start:end], jnp.float32)
+            zp_b = zeros if zero_latents else jnp.asarray(v["zpred"][start:end], jnp.float32)
             loss = eval_step(
                 bridge,
-                jnp.asarray(va_zt[start:end], jnp.float32),
-                jnp.asarray(target_z[start:end], jnp.float32),
-                jnp.asarray(va_ids[start:end], jnp.int32),
-                jnp.asarray(va_pmask[start:end], jnp.int32),
-                jnp.asarray(va_lmask[start:end], jnp.int32),
+                zt_b,
+                zp_b,
+                jnp.asarray(v["ids"][start:end], jnp.int32),
+                jnp.asarray(v["pmask"][start:end], jnp.int32),
+                jnp.asarray(v["lmask"][start:end], jnp.int32),
             )
             losses.append(float(loss))
         return float(np.mean(losses)) if losses else float("nan")
 
-    # Measure zero-prefix baseline (pure frozen Qwen2 without JEPA signal)
-    zero_val_loss = float(
-        eval_step(
-            bridge,
-            jnp.zeros((batch_size, cfg.latent_dim), jnp.float32),
-            jnp.zeros((batch_size, cfg.latent_dim), jnp.float32),
-            jnp.asarray(va_ids[:batch_size], jnp.int32),
-            jnp.asarray(va_pmask[:batch_size], jnp.int32),
-            jnp.asarray(va_lmask[:batch_size], jnp.int32),
-        )
-    )
-    step0_val = evaluate_val(use_predicted=True)
-    print(f"[Step 0] val_ce (predicted z_pred)={step0_val:.4f} | zero-latent batch CE={zero_val_loss:.4f}", flush=True)
+    def evaluate_all_val(*, zero_latents: bool = False) -> tuple[float, dict[str, float]]:
+        per_ds = {
+            ds_name: evaluate_split(v, zero_latents=zero_latents)
+            for ds_name, v in val_tokenized.items()
+        }
+        macro = float(np.mean(list(per_ds.values())))
+        return macro, per_ds
 
-    best_val = step0_val
-    ckpt_path = Path(cfg.train.checkpoint_dir) / f"best_soft_prompt_{dataset_name}.pkl"
+    zero_macro, zero_per = evaluate_all_val(zero_latents=True)
+    step0_macro, step0_per = evaluate_all_val(zero_latents=False)
+    detail_0 = " | ".join(f"{k}={v:.4f} (zero={zero_per[k]:.4f})" for k, v in step0_per.items())
+    print(f"[Step 0] val_ce={step0_macro:.4f} | {detail_0}", flush=True)
+
+    best_val = step0_macro
+    ckpt_path = Path(cfg.train.checkpoint_dir) / f"best_soft_prompt_{tag}.pkl"
     global_step = 0
 
     for epoch in range(1, num_epochs + 1):
@@ -328,13 +397,14 @@ def train_soft_prompt(
                 )
             global_step += 1
 
-        val_ce = evaluate_val(use_predicted=True)
+        val_macro, val_per = evaluate_all_val(zero_latents=False)
         marker = ""
-        if save_best and val_ce < best_val:
-            best_val = val_ce
-            save_adapter_checkpoint(bridge, ckpt_path, cfg=cfg, epoch=epoch, val_loss=val_ce)
+        if save_best and val_macro < best_val:
+            best_val = val_macro
+            save_adapter_checkpoint(bridge, ckpt_path, cfg=cfg, epoch=epoch, val_loss=val_macro)
             marker = f"  * saved {ckpt_path}"
-        print(f"[Epoch {epoch}] val_ce (predicted z_pred)={val_ce:.4f}{marker}", flush=True)
+        detail = " | ".join(f"{k}={v:.4f}" for k, v in val_per.items())
+        print(f"[Epoch {epoch}] val_ce={val_macro:.4f} ({detail}){marker}", flush=True)
 
     # Free training JIT caches and reload best validation adapter before decoding
     del optimizer
@@ -344,25 +414,28 @@ def train_soft_prompt(
         meta = load_adapter_checkpoint(bridge, ckpt_path)
         print(
             f"\nReloaded best adapter checkpoint: {ckpt_path} "
-            f"(epoch={meta['epoch']}, val_ce={meta['val_loss']:.4f})"
+            f"(epoch={meta['epoch']}, val_ce={meta['val_loss']:.4f})",
+            flush=True,
         )
 
-    # Qualitative decoding preview on 3 unseen validation prompts using JEPA z_pred
+    # Qualitative decoding preview on 3 unseen validation prompts per domain using JEPA z_pred
     print("\n=== Sample Decodings (using JEPA Flow z_pred -> Frozen Qwen2) ===")
-    for i in range(min(3, len(va_ids))):
-        ctx_str = f"Request: {bundle['val_x'][i].strip()}\nAnswer:\n"
-        ctx_ids = jnp.asarray([llm_tok.encode(ctx_str, add_special_tokens=False)], dtype=jnp.int32)
-        gen = bridge.generate(
-            jnp.asarray(va_zt[i : i + 1], jnp.float32),
-            jnp.asarray(va_zpred[i : i + 1], jnp.float32),
-            ctx_ids,
-            max_new_tokens=48,
-            eos_token_id=llm_tok.eos_token_id,
-        )
-        decoded = llm_tok.decode(np.asarray(gen[0]), skip_special_tokens=True).strip()
-        print(f"\nQ:    {bundle['val_x'][i]}")
-        print(f"TRUE: {bundle['val_y'][i]}")
-        print(f"GEN:  {decoded}")
+    for ds_name, v in val_tokenized.items():
+        print(f"\n--- {ds_name} ---")
+        for i in range(min(3, len(v["ids"]))):
+            ctx_str = f"Request: {v['x'][i].strip()}\nAnswer:\n"
+            ctx_ids = jnp.asarray([llm_tok.encode(ctx_str, add_special_tokens=False)], dtype=jnp.int32)
+            gen = bridge.generate(
+                jnp.asarray(v["zt"][i : i + 1], jnp.float32),
+                jnp.asarray(v["zpred"][i : i + 1], jnp.float32),
+                ctx_ids,
+                max_new_tokens=48,
+                eos_token_id=llm_tok.eos_token_id,
+            )
+            decoded = llm_tok.decode(np.asarray(gen[0]), skip_special_tokens=True).strip()
+            print(f"\nQ:    {v['x'][i]}")
+            print(f"TRUE: {v['y'][i]}")
+            print(f"GEN:  {decoded}")
 
 
 if __name__ == "__main__":
@@ -380,9 +453,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--scale",
         type=str,
-        choices=["local", "a100"],
+        choices=["local", "a100", "v6e-4"],
         default="local",
-        help="Hardware scale preset ('local' = Qwen2.5-Coder-0.5B, 'a100' = Qwen2.5-Coder-1.5B)",
+        help="Hardware scale preset ('local' = Qwen2.5-Coder-0.5B, 'a100'/'v6e-4' = Qwen2.5-Coder-1.5B)",
     )
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()

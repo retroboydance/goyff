@@ -97,6 +97,17 @@ def _build_prefix_causal_model(backbone) -> tuple[keras.Model, float]:
     return prefix_model, embed_rms
 
 
+@nnx.jit
+def _decode_step_logits(
+    mod: "FrozenCausalLMBridge",
+    zt: jax.Array,
+    ztgt: jax.Array,
+    seq: jax.Array,
+    mask: jax.Array,
+) -> jax.Array:
+    return mod(zt, ztgt, seq, mask)
+
+
 class FrozenCausalLMBridge(nnx.Module):
     """Combines a trainable JEPASoftPromptAdapter with a completely frozen Qwen2 LM."""
 
@@ -219,7 +230,8 @@ class FrozenCausalLMBridge(nnx.Module):
     ) -> jax.Array:
         """Autoregressively decode tokens conditioned on (z_t, z_target) + symbolic context_ids."""
         batch_size, ctx_len = context_ids.shape
-        total_len = ctx_len + max_new_tokens
+        # Bucket padded length to multiples of 64 to prevent XLA recompilation across prompts
+        total_len = ((ctx_len + max_new_tokens + 63) // 64) * 64
         seq = jnp.zeros((batch_size, total_len), dtype=jnp.int32)
         seq = seq.at[:, :ctx_len].set(context_ids.astype(jnp.int32))
         mask = jnp.zeros((batch_size, total_len), dtype=jnp.int32)
@@ -228,13 +240,9 @@ class FrozenCausalLMBridge(nnx.Module):
         k = self.num_prefix_tokens
         base_key = jax.random.PRNGKey(0) if key is None else key
 
-        @nnx.jit
-        def _step_logits(mod, zt, ztgt, s, m):
-            return mod(zt, ztgt, s, m)
-
         for step in range(max_new_tokens):
             cur_len = ctx_len + step
-            logits = _step_logits(self, z_t, z_target, seq, mask)
+            logits = _decode_step_logits(self, z_t, z_target, seq, mask)
             # Logit at position (k + cur_len - 1) predicts the next token at cur_len
             next_logits = logits[:, k + cur_len - 1, :]
             if temperature > 0.0:

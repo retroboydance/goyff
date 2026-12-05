@@ -538,7 +538,7 @@ def main() -> None:
     parser.add_argument(
         "--soft-prompt-checkpoint",
         type=Path,
-        default=Path("checkpoints/best_soft_prompt_nl2bash.pkl"),
+        default=Path("checkpoints/best_soft_prompt_nl2bash_spider.pkl"),
         help="Path to trained JEPASoftPromptAdapter checkpoint (for --backend softprompt)",
     )
     parser.add_argument(

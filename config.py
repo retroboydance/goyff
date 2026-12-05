@@ -173,34 +173,51 @@ DATASET_PRESETS: dict[str, dict] = {
 
 
 def apply_scale_preset(cfg: "JEPAConfig", scale: str) -> "JEPAConfig":
-    """Apply hardware scale presets ('local' for 8 GB RTX 4070, 'a100' for 40/80 GB Colab A100)."""
+    """Apply hardware scale presets ('local' = 8 GB GPU, 'a100' = 40/80 GB GPU, 'v6e-4' = 4x TPU v6e)."""
     if scale == "local":
         return cfg
-    if scale == "a100":
+    if scale in ("a100", "v6e-4"):
         cfg.encoder.preset = "modern_bert_large_en"
         cfg.encoder.tokenizer_name = "answerdotai/ModernBERT-large"
         cfg.encoder.in_dim = 1024
         cfg.encoder.proj_hidden_dim = 2048
         cfg.max_length = 512
         cfg.predictor.num_train_samples = 8
-        cfg.data.batch_size = 128
         if cfg.data.cond_max_length is not None:
             cfg.data.cond_max_length = 128
-        if cfg.data.mix_slots is not None:
-            cfg.data.mix_slots = {
-                "leandojo": 32,
-                "commitpack": 24,
-                "gsm8k": 24,
-                "nl2bash": 20,
-                "codesearchnet": 16,
-                "spider": 12,
-            }
-            cfg.data.steps_per_epoch = 1000
+
+        if scale == "a100":
+            cfg.data.batch_size = 128
+            if cfg.data.mix_slots is not None:
+                cfg.data.mix_slots = {
+                    "leandojo": 32,
+                    "commitpack": 24,
+                    "gsm8k": 24,
+                    "nl2bash": 20,
+                    "codesearchnet": 16,
+                    "spider": 12,
+                }
+                cfg.data.steps_per_epoch = 1000
+        else:  # v6e-4 (4 x 32 GB HBM TPU v6e, SPMD data-parallel)
+            cfg.data.batch_size = 256  # 64 per chip x 4 chips
+            cfg.train.learning_rate = 1.5e-4
+            cfg.train.num_epochs = 15
+            if cfg.data.mix_slots is not None:
+                cfg.data.mix_slots = {
+                    "leandojo": 64,
+                    "commitpack": 48,
+                    "gsm8k": 48,
+                    "nl2bash": 40,
+                    "codesearchnet": 32,
+                    "spider": 24,
+                }  # B=256, B_cond=112 — all slots divisible by 4
+                cfg.data.steps_per_epoch = 500  # 128k pairs/epoch
+
         cfg.soft_prompt.llm_preset = "qwen2.5_coder_1.5b"
         cfg.soft_prompt.llm_tokenizer_name = "Qwen/Qwen2.5-Coder-1.5B"
         cfg.soft_prompt.max_seq_length = 512
         return cfg
-    raise ValueError(f"Unknown scale preset {scale!r}; expected 'local' or 'a100'")
+    raise ValueError(f"Unknown scale preset {scale!r}; expected 'local', 'a100', or 'v6e-4'")
 
 
 def scale_mix_slots(slots: dict[str, int], target_batch_size: int) -> dict[str, int]:

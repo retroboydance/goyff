@@ -7,6 +7,7 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 import optax
 from flax import nnx
@@ -179,6 +180,41 @@ def train(
     )
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
 
+    # 2b. Optional multi-device SPMD data parallelism (e.g. 4x TPU v6e Pod)
+    devices = jax.devices()
+    n_devices = len(devices)
+    data_sharding = None
+    replicated_sharding = None
+    if n_devices > 1:
+        if cfg.data.batch_size % n_devices != 0:
+            raise ValueError(
+                f"Global batch_size={cfg.data.batch_size} must be divisible by n_devices={n_devices}"
+            )
+        if is_mixed and mixed_train_ds.cond_batch_size % n_devices != 0:
+            raise ValueError(
+                f"Mixed cond_batch_size={mixed_train_ds.cond_batch_size} must be divisible by n_devices={n_devices}"
+            )
+        mesh = Mesh(np.array(devices), ("data",))
+        replicated_sharding = NamedSharding(mesh, P())
+        data_sharding = NamedSharding(mesh, P("data"))
+        # Replicate all model params, frozen backbone vars, and optimizer state across devices
+        graph_state = nnx.state((model, optimizer))
+        graph_state = jax.device_put(graph_state, replicated_sharding)
+        nnx.update((model, optimizer), graph_state)
+        print(
+            f"SPMD Data Parallelism enabled: {n_devices} devices ({devices[0].platform}) | "
+            f"global B={cfg.data.batch_size} ({cfg.data.batch_size // n_devices}/device)",
+            flush=True,
+        )
+
+    def _shard_batch(b: PairBatch) -> PairBatch:
+        if data_sharding is None:
+            return b
+        return jax.tree.map(
+            lambda x: jax.device_put(x, data_sharding) if x is not None else None,
+            b,
+        )
+
     # 3. JIT-compiled training step (compiled once for all epochs)
     sigreg_cfg = cfg.sigreg
 
@@ -219,7 +255,11 @@ def train(
         all_metrics = {}
         for split_name, ds in val_splits.items():
             m = evaluate_jepa(
-                model.encoder, model.predictor, ds, batch_size=cfg.data.batch_size
+                model.encoder,
+                model.predictor,
+                ds,
+                batch_size=cfg.data.batch_size,
+                data_sharding=data_sharding,
             )
             all_metrics[split_name] = m
             label = f"{tag} | {split_name}" if is_mixed else tag
@@ -229,7 +269,10 @@ def train(
 
     for split_name, ds in val_splits.items():
         base_metrics = evaluate_frozen_baseline(
-            model.encoder, ds, batch_size=cfg.data.batch_size
+            model.encoder,
+            ds,
+            batch_size=cfg.data.batch_size,
+            data_sharding=data_sharding,
         )
         prefix = f"Frozen ModernBERT | {split_name}" if is_mixed else "Frozen ModernBERT"
         print(
@@ -272,7 +315,9 @@ def train(
 
         for step_in_epoch, batch in enumerate(pbar, start=1):
             step_key = jax.random.fold_in(base_key, global_step)
-            metrics = train_step(model, optimizer, step_key, batch)
+            if replicated_sharding is not None:
+                step_key = jax.device_put(step_key, replicated_sharding)
+            metrics = train_step(model, optimizer, step_key, _shard_batch(batch))
 
             if step_in_epoch == 1:
                 # Block on step 1 so XLA compile finishes before starting throughput timer
@@ -358,9 +403,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--scale",
         type=str,
-        choices=["local", "a100"],
+        choices=["local", "a100", "v6e-4"],
         default="local",
-        help="Hardware scale preset ('local' = 8 GB RTX 4070, 'a100' = 40/80 GB Colab A100)",
+        help="Hardware scale preset ('local' = 8 GB GPU, 'a100' = 40/80 GB GPU, 'v6e-4' = 4x TPU v6e)",
     )
     parser.add_argument(
         "--smoke-test",
