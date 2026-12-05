@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.cache/
+checkpoints/
+*.pkl
+*.db
+*.duckdb
+*.duckdb.wal
+*.parquet
