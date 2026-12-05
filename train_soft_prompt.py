@@ -13,7 +13,7 @@ from flax import nnx
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
-from config import JEPAConfig, apply_dataset_preset
+from config import JEPAConfig, apply_dataset_preset, apply_scale_preset
 from data import _extract_raw_columns
 from encoder import LanguageJEPAEncoder, load_modernbert_with_lora
 from eval import _pad_to_batch_size
@@ -375,13 +375,25 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default="spider")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--max-seq-length", type=int, default=128)
+    parser.add_argument("--max-seq-length", type=int, default=None)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument(
+        "--scale",
+        type=str,
+        choices=["local", "a100"],
+        default="local",
+        help="Hardware scale preset ('local' = Qwen2.5-Coder-0.5B, 'a100' = Qwen2.5-Coder-1.5B)",
+    )
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()
 
     cfg = JEPAConfig()
-    cfg.soft_prompt.max_seq_length = args.max_seq_length
+    if args.scale != "local":
+        apply_scale_preset(cfg, args.scale)
+    if args.max_seq_length is not None:
+        cfg.soft_prompt.max_seq_length = args.max_seq_length
+    elif args.scale == "local":
+        cfg.soft_prompt.max_seq_length = 128
     cfg.soft_prompt.learning_rate = args.lr
 
     if args.smoke_test:
