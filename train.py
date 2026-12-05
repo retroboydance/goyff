@@ -1,5 +1,7 @@
 import argparse
 import pickle
+import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -81,7 +83,11 @@ def format_eval_line(tag: str, metrics: dict[str, float]) -> str:
     )
 
 
-def train(cfg: JEPAConfig, max_steps_per_epoch: int | None = None) -> None:
+def train(
+    cfg: JEPAConfig,
+    max_steps_per_epoch: int | None = None,
+    resume_from: Path | None = None,
+) -> None:
     rngs = nnx.Rngs(cfg.seed)
     base_key = jax.random.PRNGKey(cfg.seed)
 
@@ -144,6 +150,10 @@ def train(cfg: JEPAConfig, max_steps_per_epoch: int | None = None) -> None:
     encoder = LanguageJEPAEncoder.from_config(cfg, backbone, rngs=rngs)
     predictor = build_predictor(cfg, rngs=rngs)
     model = LanguageJEPA(encoder, predictor)
+    if resume_from is not None:
+        meta = load_trainable_checkpoint(model, resume_from)
+        prev_ep = meta.get("epoch") if isinstance(meta, dict) else None
+        print(f"Resumed trainable weights from {resume_from} (prev_epoch={prev_ep})", flush=True)
 
     n_trainable = sum(
         x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param))
@@ -213,7 +223,7 @@ def train(cfg: JEPAConfig, max_steps_per_epoch: int | None = None) -> None:
             )
             all_metrics[split_name] = m
             label = f"{tag} | {split_name}" if is_mixed else tag
-            print(format_eval_line(label, m))
+            print(format_eval_line(label, m), flush=True)
         mean_r5 = float(np.mean([m["l2_R@5"] for m in all_metrics.values()]))
         return mean_r5, all_metrics
 
@@ -249,16 +259,25 @@ def train(cfg: JEPAConfig, max_steps_per_epoch: int | None = None) -> None:
                 drop_last=True,
                 seed=cfg.seed + epoch,
             )
+        use_tqdm = sys.stderr.isatty()
         pbar = tqdm(
             batch_iter,
             total=steps_per_epoch,
             desc=f"Epoch {epoch}/{cfg.train.num_epochs}",
             dynamic_ncols=True,
+            disable=not use_tqdm,
         )
+        post_compile_t0: float | None = None
+        log_interval = max(1, cfg.train.log_every * 5)
 
         for step_in_epoch, batch in enumerate(pbar, start=1):
             step_key = jax.random.fold_in(base_key, global_step)
             metrics = train_step(model, optimizer, step_key, batch)
+
+            if step_in_epoch == 1:
+                # Block on step 1 so XLA compile finishes before starting throughput timer
+                _ = float(metrics["total"])
+                post_compile_t0 = time.perf_counter()
 
             if (
                 step_in_epoch == 1
@@ -266,12 +285,32 @@ def train(cfg: JEPAConfig, max_steps_per_epoch: int | None = None) -> None:
                 or step_in_epoch == steps_per_epoch
             ):
                 lr_now = float(lr_schedule(global_step))
-                pbar.set_postfix(
-                    tot=f"{float(metrics['total']):.3f}",
-                    pred=f"{float(metrics['pred']):.3f}",
-                    reg=f"{float(metrics['sigreg']):.2f}",
-                    lr=f"{lr_now:.1e}",
-                )
+                tot_val = float(metrics["total"])
+                pred_val = float(metrics["pred"])
+                reg_val = float(metrics["sigreg"])
+                if use_tqdm:
+                    pbar.set_postfix(
+                        tot=f"{tot_val:.3f}",
+                        pred=f"{pred_val:.3f}",
+                        reg=f"{reg_val:.2f}",
+                        lr=f"{lr_now:.1e}",
+                    )
+                elif (
+                    step_in_epoch == 1
+                    or step_in_epoch % log_interval == 0
+                    or step_in_epoch == steps_per_epoch
+                ):
+                    eta_str = ""
+                    if step_in_epoch > 1 and post_compile_t0 is not None:
+                        elapsed = time.perf_counter() - post_compile_t0
+                        sec_per_it = elapsed / (step_in_epoch - 1)
+                        rem_min = sec_per_it * (steps_per_epoch - step_in_epoch) / 60.0
+                        eta_str = f" | {sec_per_it:.2f}s/it | ETA {rem_min:.1f}m"
+                    print(
+                        f"[Epoch {epoch}/{cfg.train.num_epochs} | step {step_in_epoch}/{steps_per_epoch}] "
+                        f"tot={tot_val:.3f} pred={pred_val:.3f} reg={reg_val:.2f} lr={lr_now:.1e}{eta_str}",
+                        flush=True,
+                    )
             global_step += 1
 
             if max_steps_per_epoch is not None and step_in_epoch >= max_steps_per_epoch:
@@ -289,7 +328,8 @@ def train(cfg: JEPAConfig, max_steps_per_epoch: int | None = None) -> None:
                     metrics=val_all if is_mixed else val_all[cfg.data.name],
                 )
                 print(
-                    f"  * saved {ckpt_path} (mean L2 R@5={mean_r5*100:.2f}%)"
+                    f"  * saved {ckpt_path} (mean L2 R@5={mean_r5*100:.2f}%)",
+                    flush=True,
                 )
 
 
@@ -304,7 +344,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--epochs", type=int, default=None, help="Override num_epochs")
     parser.add_argument("--batch-size", type=int, default=None, help="Override batch_size")
+    parser.add_argument("--max-length", type=int, default=None, help="Override max_length")
+    parser.add_argument("--steps-per-epoch", type=int, default=None, help="Override steps_per_epoch (mixed)")
     parser.add_argument("--lr", type=float, default=None, help="Override learning_rate")
+    parser.add_argument("--resume", type=Path, default=None, help="Resume trainable weights from checkpoint")
     parser.add_argument(
         "--predictor",
         type=str,
@@ -335,6 +378,10 @@ if __name__ == "__main__":
         cfg.train.num_epochs = args.epochs
     if args.batch_size is not None:
         cfg.data.batch_size = args.batch_size
+    if args.max_length is not None:
+        cfg.max_length = args.max_length
+    if args.steps_per_epoch is not None:
+        cfg.data.steps_per_epoch = args.steps_per_epoch
     if args.lr is not None:
         cfg.train.learning_rate = args.lr
     if args.predictor is not None:
@@ -345,6 +392,6 @@ if __name__ == "__main__":
     if args.smoke_test:
         cfg.train.num_epochs = 1
         cfg.train.save_best = False
-        train(cfg, max_steps_per_epoch=3)
+        train(cfg, max_steps_per_epoch=3, resume_from=args.resume)
     else:
-        train(cfg)
+        train(cfg, resume_from=args.resume)

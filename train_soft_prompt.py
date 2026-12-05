@@ -296,7 +296,7 @@ def train_soft_prompt(
         )
     )
     step0_val = evaluate_val(use_predicted=True)
-    print(f"[Step 0] val_ce (predicted z_pred)={step0_val:.4f} | zero-latent batch CE={zero_val_loss:.4f}")
+    print(f"[Step 0] val_ce (predicted z_pred)={step0_val:.4f} | zero-latent batch CE={zero_val_loss:.4f}", flush=True)
 
     best_val = step0_val
     ckpt_path = Path(cfg.train.checkpoint_dir) / f"best_soft_prompt_{dataset_name}.pkl"
@@ -334,7 +334,7 @@ def train_soft_prompt(
             best_val = val_ce
             save_adapter_checkpoint(bridge, ckpt_path, cfg=cfg, epoch=epoch, val_loss=val_ce)
             marker = f"  * saved {ckpt_path}"
-        print(f"[Epoch {epoch}] val_ce (predicted z_pred)={val_ce:.4f}{marker}")
+        print(f"[Epoch {epoch}] val_ce (predicted z_pred)={val_ce:.4f}{marker}", flush=True)
 
     # Free training JIT caches and reload best validation adapter before decoding
     del optimizer
