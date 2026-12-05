@@ -12,7 +12,7 @@ gcloud auth login
 gcloud config set project YOUR_GCP_PROJECT_ID
 gcloud services enable tpu.googleapis.com
 ```
-*(Pick a zone that has `v6e-4` capacity, e.g. `us-east1-d`, `us-central1-b`, or `europe-west4-a`.)*
+*(Default zone below is **`europe-west4-a`** — Netherlands, which supports `v6e-4` Trillium TPUs.)*
 
 ---
 
@@ -21,7 +21,7 @@ gcloud services enable tpu.googleapis.com
 **Option A — Spot / Preemptible (~$3.30/hr, ~70% cheaper, recommended!):**
 ```bash
 gcloud compute tpus tpu-vm create goyff-v6e \
-  --zone=us-east1-d \
+  --zone=europe-west4-a \
   --accelerator-type=v6e-4 \
   --version=v2-alpha-tpuv6e \
   --spot
@@ -30,19 +30,19 @@ gcloud compute tpus tpu-vm create goyff-v6e \
 **Option B — On-Demand (~$11/hr, cannot be preempted):**
 ```bash
 gcloud compute tpus tpu-vm create goyff-v6e \
-  --zone=us-east1-d \
+  --zone=europe-west4-a \
   --accelerator-type=v6e-4 \
   --version=v2-alpha-tpuv6e
 ```
 
-> **Billing starts as soon as this command finishes.** If `us-east1-d` reports stockout, swap `--zone=europe-west4-a` or `--zone=us-central1-b`.
+> **Billing starts as soon as this command finishes.** If `europe-west4-a` reports stockout, try `us-east1-d` or `us-central1-b`.
 
 ---
 
 ## 2. Connect to the TPU VM via SSH
 
 ```bash
-gcloud compute tpus tpu-vm ssh goyff-v6e --zone=us-east1-d
+gcloud compute tpus tpu-vm ssh goyff-v6e --zone=europe-west4-a
 ```
 
 ---
@@ -102,7 +102,7 @@ gcloud compute tpus tpu-vm scp \
   goyff-v6e:~/goyff/checkpoints/best_jepa_mixed_flow.pkl \
   goyff-v6e:~/goyff/checkpoints/best_soft_prompt_nl2bash_spider.pkl \
   checkpoints/v6e_large/ \
-  --zone=us-east1-d
+  --zone=europe-west4-a
 ```
 
 ---
@@ -112,11 +112,11 @@ gcloud compute tpus tpu-vm scp \
 > **CRITICAL:** Always **DELETE** the TPU VM when you finish (stopping alone can leave resources allocated). Run this from your local laptop:
 
 ```bash
-gcloud compute tpus tpu-vm delete goyff-v6e --zone=us-east1-d --quiet
+gcloud compute tpus tpu-vm delete goyff-v6e --zone=europe-west4-a --quiet
 ```
 
 Verify **zero** TPUs remain running:
 ```bash
-gcloud compute tpus tpu-vm list --zone=us-east1-d
+gcloud compute tpus tpu-vm list --zone=europe-west4-a
 ```
 It should print `Listed 0 items.`
